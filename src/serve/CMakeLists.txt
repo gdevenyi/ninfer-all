@@ -15,6 +15,8 @@ add_library(ninfer_serve STATIC
   rerank.cpp
   systemone.cpp
   systemone_transport.cpp
+  decision_l0.cpp
+  decision_budget.cpp
   decisions_http.cpp
   dexter_protocol.cpp
   dexter_server.cpp

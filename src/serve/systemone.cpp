@@ -420,6 +420,129 @@ std::optional<RequestedReasoningEffort> parse_decision_reasoning_effort(const Js
     return parsed;
 }
 
+DecisionDebias parse_debias(const Json& body, bool runoff) {
+    if (!present(body, "debias")) {
+        return runoff ? DecisionDebias::Runoff : DecisionDebias::None;
+    }
+    const Json& value = body.at("debias");
+    if (!value.is_string()) { bad_request("debias must be none, runoff or l0", "debias"); }
+    const std::string& mode = value.get_ref<const std::string&>();
+    DecisionDebias parsed   = DecisionDebias::None;
+    if (mode == "none") {
+        parsed = DecisionDebias::None;
+    } else if (mode == "runoff") {
+        parsed = DecisionDebias::Runoff;
+    } else if (mode == "l0") {
+        parsed = DecisionDebias::L0;
+    } else {
+        bad_request("debias must be none, runoff or l0", "debias");
+    }
+    if (runoff && parsed != DecisionDebias::Runoff) {
+        bad_request("runoff: true cannot be combined with debias=" + mode, "debias");
+    }
+    return parsed;
+}
+
+L0Options parse_l0_options(const Json& body) {
+    L0Options out;
+    if (present(body, "canonical_order")) {
+        if (!body.at("canonical_order").is_boolean()) {
+            bad_request("canonical_order must be a boolean", "canonical_order");
+        }
+        out.canonical_order = body.at("canonical_order").get<bool>();
+    }
+    if (present(body, "max_permutations")) {
+        const Json& value = body.at("max_permutations");
+        if (!value.is_number_integer() || value.is_boolean() ||
+            value.get<std::int64_t>() < 1 ||
+            value.get<std::int64_t>() > static_cast<std::int64_t>(kMaximumDecisionOptions)) {
+            bad_request("max_permutations must be an integer between 1 and " +
+                            std::to_string(kMaximumDecisionOptions),
+                        "max_permutations");
+        }
+        out.max_permutations = static_cast<std::size_t>(value.get<std::int64_t>());
+    }
+    if (present(body, "combine")) {
+        const Json& value = body.at("combine");
+        if (!value.is_string()) { bad_request("combine must be logmean or mean", "combine"); }
+        const std::string& mode = value.get_ref<const std::string&>();
+        if (mode == "logmean") {
+            out.combine = L0Combine::LogMean;
+        } else if (mode == "mean") {
+            out.combine = L0Combine::Mean;
+        } else {
+            bad_request("combine must be logmean or mean", "combine");
+        }
+    }
+    if (present(body, "prior")) {
+        const Json& value = body.at("prior");
+        if (!value.is_string()) {
+            bad_request("prior must be none, content_free or batch", "prior");
+        }
+        const std::string& mode = value.get_ref<const std::string&>();
+        if (mode == "none") {
+            out.prior = DecisionPrior::None;
+        } else if (mode == "content_free") {
+            out.prior = DecisionPrior::ContentFree;
+        } else if (mode == "batch") {
+            out.prior = DecisionPrior::Batch;
+        } else {
+            bad_request("prior must be none, content_free or batch", "prior");
+        }
+    }
+    if (present(body, "prior_strength")) {
+        const Json& value = body.at("prior_strength");
+        if (!value.is_number() || value.is_boolean()) {
+            bad_request("prior_strength must be a number between 0 and 1", "prior_strength");
+        }
+        const double strength = value.get<double>();
+        if (!std::isfinite(strength) || strength < 0.0 || strength > 1.0) {
+            bad_request("prior_strength must be between 0 and 1", "prior_strength");
+        }
+        out.prior_strength = strength;
+    }
+    if (present(body, "adaptive_shifts")) {
+        if (!body.at("adaptive_shifts").is_boolean()) {
+            bad_request("adaptive_shifts must be a boolean", "adaptive_shifts");
+        }
+        out.adaptive_shifts = body.at("adaptive_shifts").get<bool>();
+    }
+    if (present(body, "adaptive_wave")) {
+        const Json& value = body.at("adaptive_wave");
+        if (!value.is_number_integer() || value.is_boolean() ||
+            value.get<std::int64_t>() < 1 ||
+            value.get<std::int64_t>() > static_cast<std::int64_t>(kMaximumDecisionOptions)) {
+            bad_request("adaptive_wave must be an integer between 1 and " +
+                            std::to_string(kMaximumDecisionOptions),
+                        "adaptive_wave");
+        }
+        out.adaptive_wave = static_cast<std::size_t>(value.get<std::int64_t>());
+    }
+    if (present(body, "adaptive_min_shifts")) {
+        const Json& value = body.at("adaptive_min_shifts");
+        if (!value.is_number_integer() || value.is_boolean() ||
+            value.get<std::int64_t>() < 1 ||
+            value.get<std::int64_t>() > static_cast<std::int64_t>(kMaximumDecisionOptions)) {
+            bad_request("adaptive_min_shifts must be an integer between 1 and " +
+                            std::to_string(kMaximumDecisionOptions),
+                        "adaptive_min_shifts");
+        }
+        out.adaptive_min_shifts = static_cast<std::size_t>(value.get<std::int64_t>());
+    }
+    if (present(body, "adaptive_margin")) {
+        const Json& value = body.at("adaptive_margin");
+        if (!value.is_number() || value.is_boolean()) {
+            bad_request("adaptive_margin must be a non-negative number", "adaptive_margin");
+        }
+        const double margin = value.get<double>();
+        if (!std::isfinite(margin) || margin < 0.0) {
+            bad_request("adaptive_margin must be non-negative", "adaptive_margin");
+        }
+        out.adaptive_margin = margin;
+    }
+    return out;
+}
+
 void require_question_count(std::size_t count, const char* param) {
     if (count == 0) { bad_request(std::string(param) + " must hold at least one question", param); }
     if (count > kMaximumDecisionQuestions) {
@@ -577,7 +700,10 @@ DecisionRequest parse_systemone_request(const Json& body) {
                           {"model", "state", "files", "images", "questions", "instructions",
                            "chat_template_kwargs", "joint", "recheck_margin", "conversation",
                            "layout", "runoff", "reasoning_margin", "reasoning_budget",
-                           "thinking_mode", "reasoning_effort"},
+                           "thinking_mode", "reasoning_effort", "debias", "canonical_order",
+                           "max_permutations", "combine", "prior", "prior_strength",
+                           "adaptive_shifts", "adaptive_wave", "adaptive_min_shifts",
+                           "adaptive_margin"},
                           "");
     if (present(body, "joint")) {
         if (!body.at("joint").is_boolean()) {
@@ -610,8 +736,14 @@ DecisionRequest parse_systemone_request(const Json& body) {
     out.reasoning_effort = parse_decision_reasoning_effort(body);
     out.layout           = parse_layout(body, out.conversation.has_value());
     out.runoff           = parse_runoff(body);
+    out.debias           = parse_debias(body, out.runoff);
+    if (out.debias == DecisionDebias::Runoff) { out.runoff = true; }
+    out.l0 = parse_l0_options(body);
     if (out.runoff && out.layout == DecisionLayout::SchemaFirst) {
         bad_request("runoff reads each option alone, after the state: use state_first", "layout");
+    }
+    if (out.debias == DecisionDebias::L0 && out.layout == DecisionLayout::SchemaFirst) {
+        bad_request("l0 debiasing rotates options after the state: use state_first", "layout");
     }
     if (present(body, "instructions")) { out.instructions = json_text(body.at("instructions")); }
     if (present(body, "chat_template_kwargs")) {
@@ -722,7 +854,10 @@ DecisionRequest parse_decisions_request(const Json& body) {
     refuse_unknown_fields(body,
                           {"model", "input", "questions", "safety_identifier", "recheck_margin",
                            "conversation", "layout", "runoff", "reasoning_margin",
-                           "reasoning_budget", "thinking_mode", "reasoning_effort"},
+                           "reasoning_budget", "thinking_mode", "reasoning_effort", "debias",
+                           "canonical_order", "max_permutations", "combine", "prior",
+                           "prior_strength", "adaptive_shifts", "adaptive_wave",
+                           "adaptive_min_shifts", "adaptive_margin"},
                           "");
     DecisionRequest out;
     out.dialect = DecisionDialect::OpenAI;
@@ -740,8 +875,14 @@ DecisionRequest parse_decisions_request(const Json& body) {
     out.reasoning_effort = parse_decision_reasoning_effort(body);
     out.layout           = parse_layout(body, out.conversation.has_value());
     out.runoff           = parse_runoff(body);
+    out.debias           = parse_debias(body, out.runoff);
+    if (out.debias == DecisionDebias::Runoff) { out.runoff = true; }
+    out.l0 = parse_l0_options(body);
     if (out.runoff && out.layout == DecisionLayout::SchemaFirst) {
         bad_request("runoff reads each option alone, after the state: use state_first", "layout");
+    }
+    if (out.debias == DecisionDebias::L0 && out.layout == DecisionLayout::SchemaFirst) {
+        bad_request("l0 debiasing rotates options after the state: use state_first", "layout");
     }
     if (!present(body, "questions") || !body.at("questions").is_array()) {
         bad_request("questions must be an array", "questions");
@@ -1314,6 +1455,59 @@ DecisionAnswer runoff_choose(const DecisionQuestion& question, const RunoffCandi
     return answer;
 }
 
+DecisionQuestion l0_permuted_question(const DecisionQuestion& question,
+                                      std::span<const std::size_t> perm) {
+    if (perm.size() != question.options.size()) {
+        throw std::invalid_argument("l0_permuted_question: permutation length mismatch");
+    }
+    DecisionQuestion out = question;
+    out.options.clear();
+    out.options.reserve(perm.size());
+    for (const std::size_t index : perm) { out.options.push_back(question.options.at(index)); }
+    return out;
+}
+
+DecisionAnswer l0_combine_answers(std::span<const DecisionAnswer> shift_answers,
+                                  std::span<const std::vector<std::size_t>> perms,
+                                  const L0Options& options, std::size_t permutations_total,
+                                  std::span<const std::vector<double>> priors,
+                                  std::string_view applied_prior_method) {
+    if (shift_answers.empty() || shift_answers.size() != perms.size()) {
+        throw std::logic_error("l0_combine_answers: shift answers and permutations must align");
+    }
+    const bool use_prior  = !priors.empty() && applied_prior_method != "none";
+    const double strength = use_prior ? l0_effective_prior_strength(options) : 0.0;
+    std::vector<std::vector<double>> raw_rows;
+    std::vector<std::vector<double>> corr_rows;
+    raw_rows.reserve(shift_answers.size());
+    corr_rows.reserve(shift_answers.size());
+    DecisionAnswer out;
+    out.exact           = true;
+    out.argmax_is_label = true;
+    const double inv    = 1.0 / static_cast<double>(shift_answers.size());
+    for (std::size_t s = 0; s < shift_answers.size(); ++s) {
+        const DecisionAnswer& row = shift_answers[s];
+        out.exact                 = out.exact && row.exact;
+        out.argmax_is_label       = out.argmax_is_label && row.argmax_is_label;
+        out.label_mass += row.label_mass * inv;
+        raw_rows.push_back(row.probabilities);
+        if (use_prior && s < priors.size() && priors[s].size() == row.probabilities.size()) {
+            corr_rows.push_back(l0_apply_prior(row.probabilities, priors[s], strength));
+        } else {
+            corr_rows.push_back(row.probabilities);
+        }
+    }
+    out.probabilities = l0_marginalize(corr_rows, perms, options.combine);
+    out.margin        = probability_margin(out.probabilities);
+    out.l0            = L0Diagnostics{.shifts_used        = shift_answers.size(),
+                                      .permutations_total = permutations_total,
+                                      .order_flip_raw     = l0_flip_rate(raw_rows, perms),
+                                      .order_flip_l0      = l0_flip_rate(corr_rows, perms),
+                                      .prior_method       = std::string(applied_prior_method),
+                                      .prior_strength     = strength};
+    return out;
+}
+
 std::string make_decision_response(const DecisionRequest& request,
                                    std::span<const DecisionAnswer> answers, int input_tokens,
                                    int output_tokens) {
@@ -1342,6 +1536,14 @@ std::string make_decision_response(const DecisionRequest& request,
                 reasoning["one_pass_margin"]        = read.one_pass_margin;
             }
             detail["reasoning"] = std::move(reasoning);
+        }
+        if (read.l0) {
+            detail["l0"] = {{"shifts_used", read.l0->shifts_used},
+                            {"permutations_total", read.l0->permutations_total},
+                            {"order_flip_raw", read.l0->order_flip_raw},
+                            {"order_flip_l0", read.l0->order_flip_l0},
+                            {"prior_method", read.l0->prior_method},
+                            {"prior_strength", read.l0->prior_strength}};
         }
         return detail;
     };

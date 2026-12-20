@@ -9,6 +9,7 @@
 // over the options gives the probabilities, their total over the vocabulary is the label mass,
 // and the winner's probability over the whole vocabulary is the confidence.
 
+#include "serve/decision_l0.h"
 #include "serve/request.h"
 #include "serve/request_json.h"
 
@@ -117,6 +118,13 @@ struct DecisionRequest {
     // unless `reasoning_effort` names another) then reads labels after the reasoning.
     DecisionThinkingMode thinking_mode = DecisionThinkingMode::Skip;
     std::optional<RequestedReasoningEffort> reasoning_effort;
+    // Order-bias handling for choices: None, Runoff (`runoff: true`), or AnyJev L0 cyclic shifts.
+    DecisionDebias debias = DecisionDebias::None;
+    L0Options l0;
+    // When true, adaptive CoT escalation compares l0_log_margin(probabilities) < reasoning_tau
+    // instead of probability margin < reasoning_margin (used by AnyJev /v1/decide).
+    bool adaptive_log_margin = false;
+    double reasoning_tau     = 0.5;
     // First numeric level for Score questions: 0 (default, 0..K-1) or 1 (1..K, K <= 9).
     int first_level = 0;
 };
@@ -193,6 +201,8 @@ struct DecisionAnswer {
     std::uint32_t reasoning_tokens = 0;
     std::vector<double> one_pass_probabilities;
     double one_pass_margin = 0.0;
+    // Present when answered under AnyJev L0 debiasing (`debias: "l0"`).
+    std::optional<L0Diagnostics> l0;
 };
 
 // The answer of one read from its first token's record, `label_tokens` aligned with
@@ -270,6 +280,20 @@ struct RunoffCandidates {
 [[nodiscard]] DecisionAnswer runoff_choose(const DecisionQuestion& question,
                                            const RunoffCandidates& candidates,
                                            std::span<const DecisionAnswer> listings);
+
+// A choice question with its options reordered by `perm`: option j of the result is
+// `question.options[perm[j]]`.
+[[nodiscard]] DecisionQuestion l0_permuted_question(const DecisionQuestion& question,
+                                                    std::span<const std::size_t> perm);
+
+// Combine per-shift L0 answers (with optional per-shift priors) into one DecisionAnswer in the
+// original option order.
+[[nodiscard]] DecisionAnswer
+l0_combine_answers(std::span<const DecisionAnswer> shift_answers,
+                   std::span<const std::vector<std::size_t>> perms, const L0Options& options,
+                   std::size_t permutations_total,
+                   std::span<const std::vector<double>> priors = {},
+                   std::string_view applied_prior_method       = "none");
 
 // One response, the answers aligned with the request's questions; `input_tokens` and
 // `output_tokens` summed over the reads.

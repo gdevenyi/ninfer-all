@@ -88,6 +88,10 @@ ninfer_add_test(ninfer_systemone_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_systemone.cpp"
   LIBRARIES ninfer_serve)
 
+ninfer_add_test(ninfer_decision_l0_budget_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_decision_l0_budget.cpp"
+  LIBRARIES ninfer_serve Threads::Threads)
+
 ninfer_add_test(ninfer_branch_memo_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_branch_memo.cpp"
   LIBRARIES ninfer_serve)

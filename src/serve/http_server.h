@@ -2,6 +2,7 @@
 
 #include "serve/answer_now.h"
 #include "serve/console_stats.h"
+#include "serve/decision_budget.h"
 #include "serve/generation_service.h"
 #include "serve/load_report.h"
 #include "serve/model_registry.h"
@@ -200,6 +201,22 @@ private:
     // POST /rerank, /reranking, /v1/rerank and /v1/reranking: the documents scored by the model.
     void handle_rerank(const httplib::Request& req, httplib::Response& res);
     // POST /v1/systemone and /v1/decisions: typed questions about a state, one read each.
+    struct DecisionExecutionResult {
+        std::vector<DecisionAnswer> answers;
+        int input_tokens          = 0;
+        int output_tokens         = 0;
+        WideLabelStyle wide_style = WideLabelStyle::Digits;
+    };
+    DecisionExecutionResult execute_decisions(DecisionRequest& request,
+                                              GenerationRequest* conversation,
+                                              ModelRegistry::Lease& lease,
+                                              const httplib::Request& req, const char* protocol,
+                                              bool apply_escalation = true);
+    void escalate_decisions(const DecisionRequest& request, const GenerationRequest* conversation,
+                            WideLabelStyle wide_style, std::span<const std::size_t> chosen,
+                            std::vector<DecisionAnswer>& answers, ModelRegistry::Lease& lease,
+                            const httplib::Request& req, const char* protocol, int& input_tokens,
+                            int& output_tokens);
     void handle_decisions(const httplib::Request& req, httplib::Response& res,
                           DecisionDialect dialect);
     void handle_props(const httplib::Request& req, httplib::Response& res) const;
@@ -268,6 +285,7 @@ private:
     mutable std::mutex facts_mutex_;
     mutable std::map<std::string, ModelFacts> facts_;
     OpenAIResponsesStore openai_responses_store_;
+    DecisionCoTBudget decision_budget_;
     OperationalLog operational_log_;
     // Mutable: a model's server_start record is written when a const handler first sees it.
     mutable JsonlRequestLog request_jsonl_;

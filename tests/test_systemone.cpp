@@ -1010,6 +1010,97 @@ void wide_letter_digit_and_thinking_mode() {
            "first_level=1 shifts score response keys and expected score by +1");
 }
 
+void l0_parsing_and_diagnostics() {
+    const DecisionRequest def = parse_systemone_request(RequestJson::parse(kSystemOne));
+    expect(def.debias == DecisionDebias::None && !def.l0.canonical_order &&
+               !def.l0.max_permutations.has_value() && def.l0.combine == L0Combine::LogMean &&
+               def.l0.prior == DecisionPrior::None && !def.l0.adaptive_shifts &&
+               def.l0.adaptive_wave == kDefaultL0AdaptiveWave &&
+               close_to(def.l0.adaptive_margin, kDefaultL0AdaptiveMargin),
+           "default debias is none with AnyJev L0 defaults");
+
+    const DecisionRequest l0_s1 = parse_systemone_request(RequestJson::parse(R"({
+      "state": "s",
+      "debias": "l0",
+      "canonical_order": true,
+      "max_permutations": 4,
+      "combine": "mean",
+      "prior": "content_free",
+      "prior_strength": 0.5,
+      "adaptive_shifts": true,
+      "adaptive_wave": 3,
+      "adaptive_min_shifts": 2,
+      "adaptive_margin": 6.5,
+      "questions": {"q": {"type": "choice", "instructions": "i", "criteria": {"a": null, "b": null}}}
+    })"));
+    expect(l0_s1.debias == DecisionDebias::L0 && !l0_s1.runoff && l0_s1.l0.canonical_order &&
+               l0_s1.l0.max_permutations == 4u && l0_s1.l0.combine == L0Combine::Mean &&
+               l0_s1.l0.prior == DecisionPrior::ContentFree &&
+               close_to(*l0_s1.l0.prior_strength, 0.5) && l0_s1.l0.adaptive_shifts &&
+               l0_s1.l0.adaptive_wave == 3u && l0_s1.l0.adaptive_min_shifts == 2u &&
+               close_to(l0_s1.l0.adaptive_margin, 6.5),
+           "System One parses all L0 debiasing options");
+
+    const DecisionRequest l0_oa = parse_decisions_request(RequestJson::parse(R"({
+      "input": "s",
+      "debias": "runoff",
+      "questions": [{"type": "choice", "instructions": "i",
+                     "choices": [{"value": "a"}, {"value": "b"}]}]
+    })"));
+    expect(l0_oa.debias == DecisionDebias::Runoff && l0_oa.runoff,
+           "debias=runoff enables runoff on OpenAI decisions");
+
+    expect(systemone_refusal(R"({"state":"s","runoff":true,"debias":"l0",
+                                 "questions":{"q":{"type":"noul","instructions":"i"}}})")
+                   .param == "debias",
+           "runoff:true and debias:l0 are mutually exclusive");
+    expect(systemone_refusal(R"({"state":"s","debias":"l0","layout":"schema_first",
+                                 "questions":{"q":{"type":"noul","instructions":"i"}}})")
+                   .param == "layout",
+           "debias:l0 requires state_first layout");
+    expect(systemone_refusal(R"({"state":"s","debias":"invalid",
+                                 "questions":{"q":{"type":"noul","instructions":"i"}}})")
+                   .param == "debias",
+           "unknown debias mode is refused");
+    expect(systemone_refusal(R"({"state":"s","prior":"invalid",
+                                 "questions":{"q":{"type":"noul","instructions":"i"}}})")
+                   .param == "prior",
+           "unknown prior mode is refused");
+    expect(systemone_refusal(R"({"state":"s","prior_strength":1.5,
+                                 "questions":{"q":{"type":"noul","instructions":"i"}}})")
+                   .param == "prior_strength",
+           "out-of-range prior_strength is refused");
+    expect(systemone_refusal(R"({"state":"s","max_permutations":0,
+                                 "questions":{"q":{"type":"noul","instructions":"i"}}})")
+                   .param == "max_permutations",
+           "zero max_permutations is refused");
+    expect(decisions_refusal(R"({"input":"s","combine":"median",
+                                 "questions":[{"type":"predicate","instructions":"i"}]})")
+                   .param == "combine",
+           "invalid combine mode is refused on OpenAI decisions");
+
+    // Verify diagnostics.l0 serialization.
+    std::vector<DecisionAnswer> ans(1);
+    ans[0] = {.probabilities   = {0.7, 0.3},
+              .label_mass      = 0.95,
+              .argmax_is_label = true,
+              .margin          = 0.4,
+              .l0              = L0Diagnostics{.shifts_used        = 2,
+                                               .permutations_total = 4,
+                                               .order_flip_raw     = 0.5,
+                                               .order_flip_l0      = 0.0,
+                                               .prior_method       = "content_free",
+                                               .prior_strength     = 1.0}};
+    const Json resp = Json::parse(make_decision_response(l0_s1, ans, 100, 2));
+    const Json& l0d = resp["diagnostics"]["q"]["l0"];
+    expect(l0d["shifts_used"] == 2 && l0d["permutations_total"] == 4 &&
+               close_to(l0d["order_flip_raw"].get<double>(), 0.5) &&
+               close_to(l0d["order_flip_l0"].get<double>(), 0.0) &&
+               l0d["prior_method"] == "content_free" &&
+               close_to(l0d["prior_strength"].get<double>(), 1.0),
+           "System One emits diagnostics.<id>.l0 when answered under L0");
+}
+
 } // namespace
 
 int main() {
@@ -1020,6 +1111,7 @@ int main() {
         media();
         boxes();
         wide_letter_digit_and_thinking_mode();
+        l0_parsing_and_diagnostics();
         singleton_score();
         reading();
         responses();

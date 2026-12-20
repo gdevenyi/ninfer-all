@@ -98,7 +98,7 @@ own visibility threshold. `/v1/decisions` keeps its existing choice/predicate/sc
 
 ### Read configuration and responses
 
-Seven settings change how the questions are asked, in both endpoints:
+Eight settings change how the questions are asked, in both endpoints:
 
 - `conversation`: an OpenAI chat completion request body (`messages`, and `tools` and
   `chat_template_kwargs` as the agent sent them). Its messages come first, rendered as that
@@ -115,6 +115,18 @@ Seven settings change how the questions are asked, in both endpoints:
   and those are compared in listings where each takes every position, their probabilities the
   geometric mean over the listings. An option outside that set keeps its pointwise probability.
   It costs one read per option plus one per kept option. It needs `state_first`.
+- `debias`: `none` (default), `runoff` (equivalent to `runoff: true`), or `l0` (AnyJev L0
+  cyclic-shift marginalization, mutually exclusive with `runoff: true` and requiring `state_first`).
+  Under `debias: "l0"`, each `choice` is read across cyclic rotations of its options (capped by
+  `max_permutations`, or rotated in a text-sorted order with `canonical_order: true` for strict
+  invariance to input listing order) and combined by `combine: "logmean"` (default, analytically
+  cancelling additive logit position bias) or `"mean"`. Optional `adaptive_shifts: true` walks
+  rotations in van der Corput spread order in waves of `adaptive_wave` (default 2), stopping once
+  at least `adaptive_min_shifts` (default 2) shifts have been read and the log-odds margin reaches
+  `adaptive_margin` (default 8.5). Optional `prior: "content_free"` scores `("N/A", "", "[MASK]")`
+  in an isolated pass (cached in the branch memo) and divides by the prior raised to
+  `prior_strength` (default 1.0 for `content_free`, 0.75 for `batch`). Per-question shift counts
+  and flip rates are reported under `diagnostics.<id>.l0`.
 - `recheck_margin` (0 to 1, default 0): an answer whose `margin` lies below it is read again alone,
   outside any shared pass, and that read is its answer, so near ties do not depend on what else ran
   with them.
@@ -128,7 +140,11 @@ Seven settings change how the questions are asked, in both endpoints:
   `one_pass_probabilities` (the answer without reasoning, in the question's option order) and
   `one_pass_margin`, from which a client can mix the two. A reasoning that reaches no answer leaves
   the answer as it was. Each such question costs a generation and a read; a lane's worth
-  (`--max-concurrency`) of the generations run at once.
+  (`--max-concurrency`) of the generations run at once. Server-wide escalation volume can be bounded
+  with [`--decision-max-cot-share`](https://iamwavecut.github.io/ninfer-all/docs/server-options.html#--decision-max-cot-share)
+  and [`--decision-cot-window`](https://iamwavecut.github.io/ninfer-all/docs/server-options.html#--decision-cot-window),
+  which reserve slots under a shared sliding-window cap before launching reasoning generations
+  (lowest-margin questions first).
 - `thinking_mode`: `skip` (the default, one-pass label readout with thinking off or closed) or
   `low`, which asks every question with thinking on first (at `low` effort unless
   `reasoning_effort` overrides it, capped by `reasoning_budget`) and reads the labels at the first
