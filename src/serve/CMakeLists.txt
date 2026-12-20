@@ -18,6 +18,7 @@ add_library(ninfer_serve STATIC
   decision_l0.cpp
   decision_budget.cpp
   decisions_http.cpp
+  decide_http.cpp
   dexter_protocol.cpp
   dexter_server.cpp
   llamacpp_http.cpp

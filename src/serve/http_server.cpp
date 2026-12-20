@@ -193,6 +193,8 @@ const char* endpoint_name(std::string_view request_path) noexcept {
     }
     if (path == "/v1/systemone") { return "systemone"; }
     if (path == "/v1/decisions") { return "openai_decisions"; }
+    if (path == "/v1/decide") { return "anyjev_decide"; }
+    if (path == "/v1/stats") { return "decision_stats"; }
     if (path == "/v1/responses") { return "openai_responses"; }
     if (path == "/v1/responses/input_tokens") { return "openai_responses_input_tokens"; }
     if (path == "/v1/messages") { return "anthropic_messages"; }
@@ -798,6 +800,21 @@ void HttpServer::register_routes() {
                   [this](const httplib::Request& req, httplib::Response& res) {
                       handle_decisions(req, res, DecisionDialect::OpenAI);
                   });
+    const httplib::Server::Handler decide = [this](const auto& req, auto& res) {
+        handle_decide(req, res);
+    };
+    server_.Post(api_route_pattern("/decide"),
+                 [this, decide](const httplib::Request& req, httplib::Response& res,
+                                const httplib::ContentReader& reader) {
+                     if (!read_coded_systemone_request(req, res, reader, options_.max_request_bytes,
+                                                       decide)) {
+                         buffer_request_body(req, res, reader, decide);
+                     }
+                 });
+    server_.Get(api_route_pattern("/stats"),
+                [this](const httplib::Request& req, httplib::Response& res) {
+                    handle_decision_stats(req, res);
+                });
     register_post(api_route_pattern("/responses"),
                   [this](const httplib::Request& req, httplib::Response& res) {
                       handle_responses(req, res);

@@ -187,6 +187,36 @@ order with each answer's `label_mass`, `argmax_is_label` and `readout`, as Syste
 by id. `safety_identifier` is accepted and ignored; streaming, tools and refusal scoring are not
 implemented.
 
+### AnyJev compatibility (`POST /v1/decide` and `GET /v1/stats`)
+
+`POST /v1/decide` (and its `/v1/v1/decide` alias, with the same `gzip`/`zstd`/`deflate` transport
+support as `/v1/systemone`) exposes an isolated compatibility adapter for AnyJev clients on top of
+the same decision execution pipeline:
+
+```bash
+curl http://127.0.0.1:8080/v1/decide -d '{
+  "state": "Customer: my package has not arrived.",
+  "question": "What does the customer want?",
+  "options": ["track_order", "refund"],
+  "kind": "choice",
+  "level": "L0",
+  "adaptive": true,
+  "tau": 0.5}'
+```
+
+A request may carry either one decision (`state`, `question`, `options`, `kind` in `choice`,
+`yes_no`, `noul` or `score`, `first_level` `1` or `0`, optional `images`, `level` in `raw`, `L0`
+or `tacit`, `adaptive`, `tau`, `thinking_mode`, `reasoning_effort`, and the L0 options above) or a
+batch `{"items": [...]}` (with optional top-level defaults inherited by each item). Batch items
+with identical `(state, images)` are grouped automatically before branched reads so their shared
+prefix runs once; `prior: "batch"` applies across items sharing a question schema once at least 8
+items are present, and `adaptive: true` reserves escalation slots across the whole batch (lowest
+log-odds `margin` first) under the shared `--decision-max-cot-share` / `--decision-cot-window` cap.
+Single requests return `{answer, index, probs, margin, route, diagnostics}` (plus `score` for score
+questions and `first_pass` / `reasoning_tokens` when `route` is `"cot"`); batch requests return
+`{"decisions": [...]}`. `GET /v1/stats` reports `{decisions, escalated, cot_share}` (and
+`window_cot_share` when `--decision-cot-window > 0`) without colliding with `GET /stats`.
+
 Every read of a request starts with the same system turn, context and state, and its prompt carries
 explicit cache boundaries after the system turn and after the state, so the first read about a new
 state resumes after the system turn. The reads of a request run as one branched read on one lane

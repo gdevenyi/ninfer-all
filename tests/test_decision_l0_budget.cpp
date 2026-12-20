@@ -1,9 +1,12 @@
 // Host unit tests for AnyJev L0 debiasing math (decision_l0) and thread-safe sliding-window CoT
 // escalation budgeting (decision_budget).
 
+#include "serve/decide_http.h"
 #include "serve/decision_budget.h"
 #include "serve/decision_l0.h"
 #include "serve/systemone.h"
+
+#include <nlohmann/json.hpp>
 
 #include <algorithm>
 #include <atomic>
@@ -344,6 +347,178 @@ void test_cot_budget_concurrent_threads() {
            "8-thread concurrent overall cot_share stays within cap");
 }
 
+void test_decide_http_contract_and_grouping() {
+    using Json = nlohmann::json;
+    const auto refusal = [](const char* body) {
+        try {
+            (void)parse_decide_request(RequestJson::parse(body));
+        } catch (const ApiException& error) {
+            return std::pair<int, std::string>{error.error().status, error.error().param};
+        }
+        return std::pair<int, std::string>{0, ""};
+    };
+
+    // Single-item choice, yes_no, noul, score, L0, adaptive, thinking_mode, images.
+    const DecideBatchRequest single = parse_decide_request(RequestJson::parse(R"({
+      "model": "m",
+      "state": "Customer: charged twice.",
+      "question": "Which team?",
+      "options": ["billing", "shipping"],
+      "kind": "choice",
+      "level": "L0",
+      "canonical_order": true,
+      "adaptive_shifts": true,
+      "adaptive": true,
+      "tau": 0.7,
+      "thinking_mode": "skip",
+      "reasoning_effort": "medium",
+      "images": ["data:image/png;base64,AA=="]
+    })"));
+    expect(!single.is_batch && single.items.size() == 1 &&
+               single.items[0].debias == DecisionDebias::L0 &&
+               single.items[0].l0.canonical_order && single.items[0].l0.adaptive_shifts &&
+               single.items[0].adaptive && close_to(single.items[0].tau, 0.7) &&
+               single.items[0].reasoning_effort == RequestedReasoningEffort::Medium &&
+               single.items[0].media.size() == 1,
+           "POST /v1/decide parses single choice with L0, adaptive, effort, and image");
+
+    const DecideBatchRequest yn = parse_decide_request(RequestJson::parse(
+        R"({"state":"s","question":"Urgent?","kind":"yes_no"})"));
+    expect(yn.items[0].question.type == DecisionType::Noul &&
+               yn.items[0].question.options.size() == 2 &&
+               yn.items[0].question.options[0].text == "yes",
+           "kind=yes_no maps to Noul yes/no");
+
+    const DecideBatchRequest score1 = parse_decide_request(RequestJson::parse(
+        R"({"state":"s","question":"Severity?","kind":"score","options":["low","med","high"]})"));
+    expect(score1.items[0].question.type == DecisionType::Score &&
+               score1.items[0].first_level == 1,
+           "kind=score defaults to first_level=1 matching AnyJev");
+
+    // Refusals: 400 and 501.
+    expect(refusal(R"({"state":"s","options":["a","b"]})").first == 400,
+           "missing question refused with 400");
+    expect(refusal(R"({"state":"s","question":"q","options":["only"]})").first == 400,
+           "single choice option refused with 400");
+    expect(refusal(R"({"state":"s","question":"q","options":["a","a"]})").first == 400,
+           "duplicate options refused with 400");
+    expect(refusal(R"({"state":"s","question":"q","kind":"bogus","options":["a","b"]})").first == 400,
+           "unknown kind refused with 400");
+    expect(refusal(R"({"state":"s","question":"q","kind":"score","first_level":2,"options":["a","b"]})").first == 400,
+           "first_level outside 0|1 refused with 400");
+    expect(refusal(R"({"state":"s","question":"q","options":["a","b"],"unknown":1})").first == 400,
+           "unknown field refused with 400");
+    expect(refusal(R"({"state":"s","question":"q","options":["a","b"],"audio":["x"]})").first == 501,
+           "audio field refused with 501");
+    expect(refusal(R"({"state":"s","question":"q","options":["a","b"],"images":["/etc/passwd"]})").first == 400,
+           "local image path refused with 400");
+    expect(refusal(R"({"items":[]})").first == 400, "empty batch items refused with 400");
+
+    // Batch inheritance + (state, media) prefix grouping.
+    const DecideBatchRequest batch = parse_decide_request(RequestJson::parse(R"({
+      "level": "L0",
+      "adaptive": true,
+      "tau": 0.6,
+      "items": [
+        {"state": "doc A", "images": ["data:image/png;base64,AA=="], "question": "Q1", "options": ["x", "y"]},
+        {"state": "doc B", "images": ["data:image/png;base64,AA=="], "question": "Q2", "options": ["x", "y"]},
+        {"state": "doc A", "images": ["data:image/png;base64,AA=="], "question": "Q3", "options": ["a", "b"]},
+        {"state": "doc A", "images": ["data:image/png;base64,BB=="], "question": "Q4", "options": ["x", "y"], "adaptive": false}
+      ]
+    })"));
+    expect(batch.is_batch && batch.items.size() == 4 &&
+               batch.items[0].debias == DecisionDebias::L0 && batch.items[0].adaptive &&
+               !batch.items[3].adaptive && close_to(batch.items[2].tau, 0.6),
+           "batch inherits top-level defaults and honors per-item overrides");
+    const std::vector<DecideGroup> groups = group_decide_items(batch);
+    expect(groups.size() == 3 &&
+               groups[0].item_indices == std::vector<std::size_t>({0, 2}) &&
+               groups[1].item_indices == std::vector<std::size_t>({1}) &&
+               groups[2].item_indices == std::vector<std::size_t>({3}),
+           "group_decide_items groups items with identical (state, media) for shared-prefix execution");
+
+    // Batch prior: no-op below min_prior_n (8), applied at n >= 8 with strength 0.75.
+    {
+        RequestJson req7 = {{"prior", "batch"}, {"items", RequestJson::array()}};
+        for (int i = 0; i < 7; ++i) {
+            req7["items"].push_back({{"state", "s" + std::to_string(i)},
+                                     {"question", "Q"},
+                                     {"options", {"a", "b"}}});
+        }
+        const DecideBatchRequest b7 = parse_decide_request(req7);
+        std::vector<DecisionAnswer> a7(7, DecisionAnswer{.probabilities = {0.8, 0.2}});
+        apply_decide_batch_prior(b7, a7);
+        expect(close_to(a7[0].probabilities[0], 0.8, 1e-12),
+               "batch prior stays inactive below min_prior_n (7 < 8)");
+
+        RequestJson req8 = req7;
+        req8["items"].push_back({{"state", "s7"}, {"question", "Q"}, {"options", {"a", "b"}}});
+        const DecideBatchRequest b8 = parse_decide_request(req8);
+        std::vector<DecisionAnswer> a8(8, DecisionAnswer{.probabilities = {0.8, 0.2}});
+        apply_decide_batch_prior(b8, a8);
+        expect(a8[0].probabilities[0] > 0.5 && a8[0].probabilities[0] < 0.8 && a8[0].l0 &&
+                   a8[0].l0->prior_method == "batch" && close_to(a8[0].l0->prior_strength, 0.75),
+               "batch prior activates at n=8 with default strength 0.75");
+    }
+
+    // Response serialization: single CoT (with first_pass), score (first_level=1), batch, /v1/stats.
+    {
+        std::vector<DecisionAnswer> ans(1);
+        ans[0] = {.probabilities          = {0.9, 0.1},
+                  .label_mass             = 0.99,
+                  .argmax_is_label        = true,
+                  .margin                 = 0.8,
+                  .reasoned               = true,
+                  .reasoning_tokens       = 37,
+                  .one_pass_probabilities = {0.55, 0.45},
+                  .one_pass_margin        = 0.1,
+                  .l0                     = L0Diagnostics{.shifts_used        = 2,
+                                                          .permutations_total = 2,
+                                                          .order_flip_raw     = 0.0,
+                                                          .order_flip_l0      = 0.0,
+                                                          .prior_method       = "none",
+                                                          .prior_strength     = 0.0}};
+        const Json out = Json::parse(make_decide_response(single, ans));
+        expect(out["answer"] == "billing" && out["index"] == 0 && out["route"] == "cot" &&
+                   out["reasoning_tokens"] == 37 &&
+                   close_to(out["probs"]["billing"].get<double>(), 0.9) &&
+                   close_to(out["margin"].get<double>(), std::log(0.9) - std::log(0.1), 1e-9) &&
+                   out["first_pass"]["route"] == "one_forward" &&
+                   out["first_pass"]["answer"] == "billing" &&
+                   out["diagnostics"]["l0"]["shifts_used"] == 2,
+               "single /v1/decide response emits answer, index, probs, log-margin, route, first_pass, and l0 diagnostics");
+
+        std::vector<DecisionAnswer> score_ans(1);
+        score_ans[0] = {.probabilities = {0.2, 0.5, 0.3}, .label_mass = 1.0, .argmax_is_label = true};
+        const Json sout = Json::parse(make_decide_response(score1, score_ans));
+        expect(sout["answer"] == "med" && sout["index"] == 1 &&
+                   close_to(sout["score"].get<double>(), 2.1, 1e-9),
+               "score /v1/decide response computes 1-based expected score");
+
+        std::vector<DecisionAnswer> bans(4, DecisionAnswer{.probabilities   = {0.75, 0.25},
+                                                           .label_mass      = 0.98,
+                                                           .argmax_is_label = true});
+        const Json bout = Json::parse(make_decide_response(batch, bans));
+        expect(bout.contains("decisions") && bout["decisions"].is_array() &&
+                   bout["decisions"].size() == 4 && bout["decisions"][2]["answer"] == "a",
+               "batch /v1/decide response wraps decisions array in original item order");
+
+        const Json stats_win = Json::parse(make_decision_stats_response(
+            DecisionBudgetStats{.decisions        = 10,
+                                .escalated        = 2,
+                                .cot_share        = 0.2,
+                                .window_cot_share = 0.2}));
+        expect(stats_win["decisions"] == 10 && stats_win["escalated"] == 2 &&
+                   close_to(stats_win["cot_share"].get<double>(), 0.2) &&
+                   close_to(stats_win["window_cot_share"].get<double>(), 0.2),
+               "GET /v1/stats emits decisions, escalated, cot_share, and window_cot_share");
+        const Json stats_all = Json::parse(make_decision_stats_response(
+            DecisionBudgetStats{.decisions = 10, .escalated = 2, .cot_share = 0.2}));
+        expect(!stats_all.contains("window_cot_share"),
+               "GET /v1/stats omits window_cot_share when cot_window == 0");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -354,6 +529,7 @@ int main() {
         test_l0_priors_and_combine_answers();
         test_cot_budget_cold_start_and_window();
         test_cot_budget_concurrent_threads();
+        test_decide_http_contract_and_grouping();
     } catch (const std::exception& error) {
         std::cerr << "error: " << error.what() << '\n';
         return 1;

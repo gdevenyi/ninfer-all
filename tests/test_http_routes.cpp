@@ -80,6 +80,15 @@ int main() {
                    const std::string id = req.matches.size() > 1 ? req.matches[1].str() : "";
                    res.set_content(id, "text/plain");
                });
+    server.Get("/stats", [](const httplib::Request&, httplib::Response& res) {
+        res.set_content("engine_stats", "text/plain");
+    });
+    server.Get(api_route_pattern("/stats"), [](const httplib::Request&, httplib::Response& res) {
+        res.set_content("decision_stats", "text/plain");
+    });
+    server.Post(api_route_pattern("/decide"), [](const httplib::Request&, httplib::Response& res) {
+        res.set_content("decide", "text/plain");
+    });
     const int port = server.bind_to_any_port("127.0.0.1");
     failures += check(port > 0, "test server could not bind a loopback port");
     if (port > 0) {
@@ -100,6 +109,17 @@ int main() {
         const httplib::Result model = client.Get("/v1/v1/models/qwen3.8-27b");
         failures += check(model && model->status == 200 && model->body == "qwen3.8-27b",
                           "a doubled prefix must not shift the route's capture groups");
+        const httplib::Result engine_stats = client.Get("/stats");
+        const httplib::Result dec_stats    = client.Get("/v1/stats");
+        const httplib::Result dec_stats_v1 = client.Get("/v1/v1/stats");
+        failures += check(engine_stats && engine_stats->body == "engine_stats" && dec_stats &&
+                              dec_stats->body == "decision_stats" && dec_stats_v1 &&
+                              dec_stats_v1->body == "decision_stats",
+                          "GET /v1/stats must answer without colliding with GET /stats");
+        failures += check(post_status("/v1/decide") == 200 &&
+                              post_status("/v1/v1/decide") == 200 &&
+                              post_status("/decide") == 404,
+                          "POST /v1/decide must answer under /v1 and /v1/v1 only");
         server.stop();
         listener.join();
     }

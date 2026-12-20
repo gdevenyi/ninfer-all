@@ -219,6 +219,9 @@ private:
                             int& output_tokens);
     void handle_decisions(const httplib::Request& req, httplib::Response& res,
                           DecisionDialect dialect);
+    // POST /v1/decide and GET /v1/stats: AnyJev-compatible decision gateway and CoT cap stats.
+    void handle_decide(const httplib::Request& req, httplib::Response& res);
+    void handle_decision_stats(const httplib::Request& req, httplib::Response& res) const;
     void handle_props(const httplib::Request& req, httplib::Response& res) const;
     void handle_lora_adapters(const httplib::Request& req, httplib::Response& res) const;
     void handle_webui(const httplib::Request& req, httplib::Response& res) const;
