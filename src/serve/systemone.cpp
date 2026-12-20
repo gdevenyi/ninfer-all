@@ -396,6 +396,30 @@ std::uint32_t parse_reasoning_budget(const Json& body) {
     return static_cast<std::uint32_t>(value.get<std::int64_t>());
 }
 
+DecisionThinkingMode parse_thinking_mode(const Json& body) {
+    if (!present(body, "thinking_mode")) { return DecisionThinkingMode::Skip; }
+    const Json& value = body.at("thinking_mode");
+    if (!value.is_string()) { bad_request("thinking_mode must be skip or low", "thinking_mode"); }
+    const std::string& mode = value.get_ref<const std::string&>();
+    if (mode == "skip") { return DecisionThinkingMode::Skip; }
+    if (mode == "low") { return DecisionThinkingMode::Low; }
+    bad_request("thinking_mode must be skip or low", "thinking_mode");
+}
+
+std::optional<RequestedReasoningEffort> parse_decision_reasoning_effort(const Json& body) {
+    if (!present(body, "reasoning_effort")) { return std::nullopt; }
+    const Json& value = body.at("reasoning_effort");
+    if (!value.is_string()) {
+        bad_request("reasoning_effort must be a string", "reasoning_effort");
+    }
+    const auto parsed = parse_requested_reasoning_effort(value.get_ref<const std::string&>());
+    if (!parsed || *parsed == RequestedReasoningEffort::None) {
+        bad_request("reasoning_effort must be minimal, low, medium, high, xhigh or max",
+                    "reasoning_effort");
+    }
+    return parsed;
+}
+
 void require_question_count(std::size_t count, const char* param) {
     if (count == 0) { bad_request(std::string(param) + " must hold at least one question", param); }
     if (count > kMaximumDecisionQuestions) {
@@ -516,8 +540,9 @@ std::string label_span(const std::vector<std::string>& labels) {
 }
 
 // The label the prompt shows for each option: the first of its labels.
-std::vector<std::string> shown_labels(const DecisionQuestion& question) {
-    const DecisionLabels labels = decision_labels(question);
+std::vector<std::string> shown_labels(const DecisionQuestion& question, WideLabelStyle wide_style,
+                                      int first_level) {
+    const DecisionLabels labels = decision_labels(question, wide_style, first_level);
     std::vector<std::string> shown(question.options.size());
     for (std::size_t k = labels.texts.size(); k-- > 0;) {
         shown[labels.option[k]] = labels.texts[k];
@@ -551,7 +576,8 @@ DecisionRequest parse_systemone_request(const Json& body) {
     refuse_unknown_fields(body,
                           {"model", "state", "files", "images", "questions", "instructions",
                            "chat_template_kwargs", "joint", "recheck_margin", "conversation",
-                           "layout", "runoff", "reasoning_margin", "reasoning_budget"},
+                           "layout", "runoff", "reasoning_margin", "reasoning_budget",
+                           "thinking_mode", "reasoning_effort"},
                           "");
     if (present(body, "joint")) {
         if (!body.at("joint").is_boolean()) {
@@ -580,6 +606,8 @@ DecisionRequest parse_systemone_request(const Json& body) {
     out.recheck_margin   = parse_recheck_margin(body);
     out.reasoning_margin = parse_reasoning_margin(body);
     out.reasoning_budget = parse_reasoning_budget(body);
+    out.thinking_mode    = parse_thinking_mode(body);
+    out.reasoning_effort = parse_decision_reasoning_effort(body);
     out.layout           = parse_layout(body, out.conversation.has_value());
     out.runoff           = parse_runoff(body);
     if (out.runoff && out.layout == DecisionLayout::SchemaFirst) {
@@ -694,7 +722,7 @@ DecisionRequest parse_decisions_request(const Json& body) {
     refuse_unknown_fields(body,
                           {"model", "input", "questions", "safety_identifier", "recheck_margin",
                            "conversation", "layout", "runoff", "reasoning_margin",
-                           "reasoning_budget"},
+                           "reasoning_budget", "thinking_mode", "reasoning_effort"},
                           "");
     DecisionRequest out;
     out.dialect = DecisionDialect::OpenAI;
@@ -708,6 +736,8 @@ DecisionRequest parse_decisions_request(const Json& body) {
     out.recheck_margin   = parse_recheck_margin(body);
     out.reasoning_margin = parse_reasoning_margin(body);
     out.reasoning_budget = parse_reasoning_budget(body);
+    out.thinking_mode    = parse_thinking_mode(body);
+    out.reasoning_effort = parse_decision_reasoning_effort(body);
     out.layout           = parse_layout(body, out.conversation.has_value());
     out.runoff           = parse_runoff(body);
     if (out.runoff && out.layout == DecisionLayout::SchemaFirst) {
@@ -743,7 +773,8 @@ DecisionRequest parse_decisions_request(const Json& body) {
     return out;
 }
 
-DecisionLabels decision_labels(const DecisionQuestion& question) {
+DecisionLabels decision_labels(const DecisionQuestion& question, WideLabelStyle wide_style,
+                               int first_level) {
     DecisionLabels labels;
     const auto add = [&labels](std::string text, std::size_t option) {
         labels.texts.push_back(std::move(text));
@@ -758,6 +789,18 @@ DecisionLabels decision_labels(const DecisionQuestion& question) {
             }
             break;
         }
+        if (wide_style == WideLabelStyle::LetterDigit) {
+            // A0..Z9: two characters, up to 260 codes (>= kMaximumDecisionOptions = 255), with
+            // <= 26 root tokens and <= 10 child tokens (both <= kReadoutLogprobsMaximum = 32).
+            labels.width = 2;
+            for (std::size_t k = 0; k < question.options.size(); ++k) {
+                std::string code;
+                code.push_back(static_cast<char>('A' + (k / 10)));
+                code.push_back(static_cast<char>('0' + (k % 10)));
+                add(std::move(code), k);
+            }
+            break;
+        }
         // 00..99 or 000..254: every label as wide as the last, so no label is another's prefix.
         labels.width = std::to_string(question.options.size() - 1).size();
         for (std::size_t k = 0; k < question.options.size(); ++k) {
@@ -765,9 +808,13 @@ DecisionLabels decision_labels(const DecisionQuestion& question) {
             add(std::string(labels.width - text.size(), '0') + text, k);
         }
         break;
-    case DecisionType::Score:
-        for (std::size_t k = 0; k < question.options.size(); ++k) { add(std::to_string(k), k); }
+    case DecisionType::Score: {
+        const int base = first_level == 1 && question.options.size() <= 9 ? 1 : 0;
+        for (std::size_t k = 0; k < question.options.size(); ++k) {
+            add(std::to_string(static_cast<int>(k) + base), k);
+        }
         break;
+    }
     case DecisionType::Noul:
         // Both cases: a model that answers "Yes" is answering yes.
         add("yes", 0);
@@ -780,8 +827,9 @@ DecisionLabels decision_labels(const DecisionQuestion& question) {
 }
 
 // A question's options, after its instructions.
-std::string question_options(const DecisionQuestion& question) {
-    const std::vector<std::string> labels = shown_labels(question);
+std::string question_options(const DecisionQuestion& question, WideLabelStyle wide_style,
+                             int first_level) {
+    const std::vector<std::string> labels = shown_labels(question, wide_style, first_level);
     std::string text;
     switch (question.type) {
     case DecisionType::Box:
@@ -810,13 +858,17 @@ std::string question_options(const DecisionQuestion& question) {
 }
 
 // The reply format a question asks for.
-std::string question_reply(const DecisionQuestion& question) {
-    const std::vector<std::string> labels = shown_labels(question);
+std::string question_reply(const DecisionQuestion& question, WideLabelStyle wide_style,
+                           int first_level) {
+    const std::vector<std::string> labels = shown_labels(question, wide_style, first_level);
     switch (question.type) {
     case DecisionType::Box:
     case DecisionType::Choice:
-        return labels.front().size() == 1
-                   ? "Reply with a single letter (" + label_span(labels) + ") and nothing else."
+        if (labels.front().size() == 1) {
+            return "Reply with a single letter (" + label_span(labels) + ") and nothing else.";
+        }
+        return wide_style == WideLabelStyle::LetterDigit
+                   ? "Reply with the option's code (" + label_span(labels) + ") and nothing else."
                    : "Reply with the option's number (" + label_span(labels) +
                          ") and nothing else.";
     case DecisionType::Noul:
@@ -830,7 +882,8 @@ std::string question_reply(const DecisionQuestion& question) {
 GenerationRequest make_decision_read(const DecisionRequest& request,
                                      const DecisionQuestion& question,
                                      std::vector<ninfer::TokenId> label_tokens,
-                                     const GenerationRequest* conversation) {
+                                     const GenerationRequest* conversation,
+                                     WideLabelStyle wide_style) {
     // The context and the state are the same for every question of the request: a cache boundary
     // after them lets the later reads resume from the first one's state instead of prefilling it
     // again. The parts render as one user turn, byte for byte.
@@ -849,14 +902,15 @@ GenerationRequest make_decision_read(const DecisionRequest& request,
         for (std::size_t k = 0; k < request.questions.size(); ++k) {
             const DecisionQuestion& listed = request.questions[k];
             schema += "Question " + std::to_string(k + 1) + ": " + listed.instructions + "\n" +
-                      question_options(listed) + "\n";
+                      question_options(listed, wide_style, request.first_level) + "\n";
             if (&listed == &question) { number = k + 1; }
         }
         text = "Answer question " + std::to_string(number) + ": " + question.instructions + "\n" +
-               question_reply(question);
+               question_reply(question, wide_style, request.first_level);
     } else {
-        text = "Question: " + question.instructions + "\n" + question_options(question) +
-               question_reply(question);
+        text = "Question: " + question.instructions + "\n" +
+               question_options(question, wide_style, request.first_level) +
+               question_reply(question, wide_style, request.first_level);
     }
     GenerationRequest out;
     if (conversation != nullptr) {
@@ -904,7 +958,7 @@ GenerationRequest make_decision_read(const DecisionRequest& request,
     // a wide label's next digits resume from this read's endpoint, which a Qwen3.5-core Engine
     // with --spec publishes only for a drafting request: such a read is prepared for drafting, and
     // GenerationService::stage_read keeps the drafter only where the endpoint needs it.
-    out.speculative_drafting = decision_labels(question).width > 1;
+    out.speculative_drafting = decision_labels(question, wide_style, request.first_level).width > 1;
     // The server's default graft would be a hidden prefix the question does not expect.
     out.graft = std::string();
     return out;
@@ -912,17 +966,28 @@ GenerationRequest make_decision_read(const DecisionRequest& request,
 
 GenerationRequest make_decision_reasoning(const DecisionRequest& request,
                                           const DecisionQuestion& question,
-                                          const GenerationRequest* conversation) {
-    GenerationRequest out = make_decision_read(request, question, {}, conversation);
-    // A conversation's own thinking switch would conflict with this one.
+                                          const GenerationRequest* conversation,
+                                          WideLabelStyle wide_style) {
+    GenerationRequest out = make_decision_read(request, question, {}, conversation, wide_style);
+    // A conversation's own thinking switch or reasoning_effort would conflict with this one.
     if (!out.chat_template_kwargs_json.empty()) {
-        Json kwargs = Json::parse(out.chat_template_kwargs_json);
-        if (kwargs.is_object() && kwargs.erase("enable_thinking") != 0) {
-            out.chat_template_kwargs_json = kwargs.dump();
+        Json kwargs  = Json::parse(out.chat_template_kwargs_json);
+        bool changed = false;
+        if (kwargs.is_object()) {
+            changed |= kwargs.erase("enable_thinking") != 0;
+            if (request.reasoning_effort || request.thinking_mode == DecisionThinkingMode::Low) {
+                changed |= kwargs.erase("reasoning_effort") != 0;
+            }
+            if (changed) { out.chat_template_kwargs_json = kwargs.dump(); }
         }
     }
     out.enable_thinking   = true;
     out.thinking_budget   = request.reasoning_budget;
+    if (request.reasoning_effort) {
+        out.reasoning_effort = request.reasoning_effort;
+    } else if (request.thinking_mode == DecisionThinkingMode::Low) {
+        out.reasoning_effort = RequestedReasoningEffort::Low;
+    }
     out.max_tokens        = static_cast<int>(request.reasoning_budget + kDecisionReasoningSlack);
     out.top_logprobs      = 0;
     out.readout_tokens.clear();
@@ -1271,9 +1336,12 @@ std::string make_decision_response(const DecisionRequest& request,
                           {"argmax_is_label", read.argmax_is_label},
                           {"readout", read.exact ? "exact" : "top_k"}};
         if (read.reasoned) {
-            detail["reasoning"] = {{"tokens", read.reasoning_tokens},
-                                   {"one_pass_probabilities", read.one_pass_probabilities},
-                                   {"one_pass_margin", read.one_pass_margin}};
+            OutJson reasoning = {{"tokens", read.reasoning_tokens}};
+            if (!read.one_pass_probabilities.empty()) {
+                reasoning["one_pass_probabilities"] = read.one_pass_probabilities;
+                reasoning["one_pass_margin"]        = read.one_pass_margin;
+            }
+            detail["reasoning"] = std::move(reasoning);
         }
         return detail;
     };
@@ -1395,11 +1463,14 @@ std::string make_decision_response(const DecisionRequest& request,
                 OutJson legend        = OutJson::object();
                 OutJson probabilities = OutJson::object();
                 double score          = 0.0;
+                const int base =
+                    request.first_level == 1 && question.options.size() <= 9 ? 1 : 0;
                 for (std::size_t k = 0; k < question.options.size(); ++k) {
-                    const std::string index = std::to_string(k);
+                    const int level         = static_cast<int>(k) + base;
+                    const std::string index = std::to_string(level);
                     legend[index]           = question.options[k].text;
                     probabilities[index]    = answer.probabilities[k];
-                    score += answer.probabilities[k] * static_cast<double>(k);
+                    score += answer.probabilities[k] * static_cast<double>(level);
                 }
                 entry = {{"type", "score"},
                          {"score", score},
@@ -1442,11 +1513,13 @@ std::string make_decision_response(const DecisionRequest& request,
         case DecisionType::Score: {
             OutJson probabilities = OutJson::array();
             double score          = 0.0;
+            const int base = request.first_level == 1 && question.options.size() <= 9 ? 1 : 0;
             for (std::size_t k = 0; k < question.options.size(); ++k) {
-                probabilities.push_back({{"value", k},
+                const int level = static_cast<int>(k) + base;
+                probabilities.push_back({{"value", level},
                                          {"label", question.options[k].text},
                                          {"probability", answer.probabilities[k]}});
-                score += answer.probabilities[k] * static_cast<double>(k);
+                score += answer.probabilities[k] * static_cast<double>(level);
             }
             entry = {{"type", "score"},          {"name", name},
                      {"score", score},           {"probabilities", std::move(probabilities)},

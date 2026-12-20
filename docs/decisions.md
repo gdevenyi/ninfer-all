@@ -11,7 +11,7 @@ API, as llama.cpp, vLLM and Ollama serve it, and `POST /v1/decisions` takes the 
 shape of OpenAI's Decisions API. The served chat model is the decision model: each question becomes
 one prompt -- a fixed system turn asking for one label, then the state, the question and its
 options under one-token labels (`A`.. for a choice, `yes`/`no` for a noul, `0`.. for a score),
-thinking off (on Flint an empty reasoning block, [Flint](https://iamwavecut.github.io/ninfer-all/docs/flint.html#what-runs); on Inkling 2 an
+thinking off (on Flint an empty reasoning block, [Flint](https://iamwavecut.github.io/ninfer-all/docs/flint.html#what-runs); on Mistral 5 an empty `[THINK][/THINK]` block, [Mistral 5](https://iamwavecut.github.io/ninfer-all/docs/mistral5.html#prompts-and-generation); on Inkling 2 an
 opened text block, [Inkling 2](https://iamwavecut.github.io/ninfer-all/docs/inkling2.html#what-runs)) -- and its answer is read from the first
 reply token's exact log probabilities of
 those labels (a noul's `yes` and `Yes`, `no` and `No` added up), without sampling past it. No
@@ -39,10 +39,11 @@ request order) and optionally `instructions` (context placed ahead of the state)
 `chat_template_kwargs` (accepted for compatibility; thinking stays off). A `choice` lists 2 to 255
 options as `{name: description or null}`, a `score` 1 to 10 level descriptions lowest first, and a
 `noul` takes no criteria or `{"true": ..., "false": ...}` descriptions. A choice of up to 26 options
-is labeled `A`..`Z`; a wider one `00`..`99`, or `000`.. past 100 options, and each label is read a
-digit at a time: one read for the first digit, one for the next digit after each first digit, its
-probability the product along the label. Unknown fields, `joint` reads and a thinking request are
-refused with 400; `audio` and `videos` fields and audio data with 501.
+is labeled `A`..`Z`; a wider one `00`..`99`, or `000`.. past 100 options (or two-character codes
+`A0`..`Z9` when the model's tokenizer groups consecutive digits), and each label is read a
+character at a time: one read for the first character, one for the next character after each
+prefix, its probability the product along the label. Unknown fields, `joint` reads and a thinking
+request are refused with 400; `audio` and `videos` fields and audio data with 501.
 
 Images and video need a model with a vision tower started with `--vision` (otherwise 501).
 System One takes `files` and its alias `images` (arrays of sources), and the `image_url` parts of
@@ -76,9 +77,9 @@ A box needs an image in `files`, `images`, the state's image parts or `conversat
 of the whole image, measured downward and rightward from its top-left corner. Each edge is scored
 on a grid covering 0 to 1. The optional `criteria.step` defaults to `0.01` and must divide that
 interval evenly into 2 to 255 values. Like a choice's options, a grid of up to 26 values (a step of
-0.04 or more) is labeled `A`..`Z` and a finer one with digits; Flint, DeepSeek-V4.1, Inkling 2 and
-Muse Glimmer, whose tokenizers group digits, refuse digit labels with 400, so they read a box with a step of 0.04 or
-more. `criteria.aggregate` is `mode` (default), `mean` or `median`;
+0.04 or more) is labeled `A`..`Z` and a finer one with digits, falling back automatically to
+two-character `A0`..`Z9` codes on tokenizers that group consecutive digits (such as Flint,
+DeepSeek-V4.1, Inkling 2 and Muse Glimmer). `criteria.aggregate` is `mode` (default), `mean` or `median`;
 the mean is snapped to the nearest grid point, ties to the lower point. Crossed edge pairs are
 sorted. Each entry in `edges` reports `modal`, `mean`, `median`, the modal `probability`, and
 `moved` when sorting changed that edge. Box confidence is the least concentrated edge's confidence:
@@ -97,7 +98,7 @@ own visibility threshold. `/v1/decisions` keeps its existing choice/predicate/sc
 
 ### Read configuration and responses
 
-Five settings change how the questions are asked, in both endpoints:
+Seven settings change how the questions are asked, in both endpoints:
 
 - `conversation`: an OpenAI chat completion request body (`messages`, and `tools` and
   `chat_template_kwargs` as the agent sent them). Its messages come first, rendered as that
@@ -128,6 +129,13 @@ Five settings change how the questions are asked, in both endpoints:
   `one_pass_margin`, from which a client can mix the two. A reasoning that reaches no answer leaves
   the answer as it was. Each such question costs a generation and a read; a lane's worth
   (`--max-concurrency`) of the generations run at once.
+- `thinking_mode`: `skip` (the default, one-pass label readout with thinking off or closed) or
+  `low`, which asks every question with thinking on first (at `low` effort unless
+  `reasoning_effort` overrides it, capped by `reasoning_budget`) and reads the labels at the first
+  token after the reasoning; any question whose reasoning reaches no answer falls back to a direct
+  one-pass read.
+- `reasoning_effort`: optional effort (`minimal`, `low`, `medium`, `high`, `xhigh` or `max`)
+  applied whenever a decision reasons (either under `thinking_mode: "low"` or `reasoning_margin`).
 
 The response holds `answers` by question id: a `choice` with the most likely option, its
 `probabilities` by option (summing to 1) and `confidence`; a `noul` with `noul` (the probability of

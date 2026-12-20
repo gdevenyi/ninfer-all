@@ -50,6 +50,16 @@ enum class DecisionLayout { StateFirst, SchemaFirst };
 // System One's choice / noul / score / box; OpenAI's predicate is a noul.
 enum class DecisionType { Choice, Noul, Score, Box };
 
+// Label alphabet for choices / boxes wider than 26 options: fixed-width digits (00..99 / 000..254)
+// by default, or two-character letter+digit codes (A0..Z9, up to 260 options) for tokenizers that
+// merge consecutive digits into multi-digit tokens.
+enum class WideLabelStyle { Digits, LetterDigit };
+
+// Per-request thinking mode: Skip reads labels directly with thinking off (closing an empty
+// thought block on always-think models); Low asks the model to reason first (default effort low)
+// and reads labels exactly at the first token after the reasoning.
+enum class DecisionThinkingMode { Skip, Low };
+
 struct DecisionOption {
     // The option's wire value: a System One option name or score level, or an OpenAI choice value
     // (a string or a boolean, echoed with its type) or level label.
@@ -103,6 +113,12 @@ struct DecisionRequest {
     // read exactly at the first token after the reasoning. 0 reasons about none.
     double reasoning_margin        = 0.0;
     std::uint32_t reasoning_budget = kDefaultDecisionReasoningBudget;
+    // Skip (default) reads labels directly with thinking off; Low reasons first (at Low effort
+    // unless `reasoning_effort` names another) then reads labels after the reasoning.
+    DecisionThinkingMode thinking_mode = DecisionThinkingMode::Skip;
+    std::optional<RequestedReasoningEffort> reasoning_effort;
+    // First numeric level for Score questions: 0 (default, 0..K-1) or 1 (1..K, K <= 9).
+    int first_level = 0;
 };
 
 // Strict: unknown fields are refused. Images come as data URLs or HTTP(S) URLs, videos as data
@@ -123,7 +139,9 @@ struct DecisionLabels {
     std::size_t width = 1;
 };
 
-[[nodiscard]] DecisionLabels decision_labels(const DecisionQuestion& question);
+[[nodiscard]] DecisionLabels decision_labels(const DecisionQuestion& question,
+                                             WideLabelStyle wide_style = WideLabelStyle::Digits,
+                                             int first_level           = 0);
 
 // One read of a question: the label characters already given after its prompt, as tokens, and
 // the tokens that may come next, each with the character it adds. A question of one-token labels
@@ -153,7 +171,8 @@ decision_read_nodes(const DecisionLabels& labels,
 [[nodiscard]] GenerationRequest make_decision_read(const DecisionRequest& request,
                                                    const DecisionQuestion& question,
                                                    std::vector<ninfer::TokenId> label_tokens,
-                                                   const GenerationRequest* conversation = nullptr);
+                                                   const GenerationRequest* conversation = nullptr,
+                                                   WideLabelStyle wide_style = WideLabelStyle::Digits);
 
 struct DecisionAnswer {
     // Over the options, in order; sums to 1.
@@ -196,7 +215,9 @@ struct DecisionAnswer {
 [[nodiscard]] GenerationRequest make_decision_reasoning(const DecisionRequest& request,
                                                         const DecisionQuestion& question,
                                                         const GenerationRequest* conversation =
-                                                            nullptr);
+                                                            nullptr,
+                                                        WideLabelStyle wide_style =
+                                                            WideLabelStyle::Digits);
 
 // The read of the labels after that reasoning: `reasoning`'s prompt, which a BranchRead continues
 // by the generated tokens up to the answer, one token with `label_tokens` read out exactly.

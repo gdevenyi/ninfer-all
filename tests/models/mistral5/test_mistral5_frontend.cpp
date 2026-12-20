@@ -401,6 +401,53 @@ void test_prompt() {
                        R"({"response_format":{"type":"json_object"}})";
                }),
                "chat_template_kwargs cannot set response_format");
+        expect(refused([](ninfer::PromptInput& input) {
+                   input.messages.push_back(text_message(ninfer::ChatRole::Assistant, "b"));
+                   input.options.continuation =
+                       ninfer::PromptContinuationMode::ContinueFinalAssistant;
+                   input.options.open_answer = true;
+               }),
+               "an opened answer requires a new assistant turn");
+        expect(refused([](ninfer::PromptInput& input) {
+                   input.options.tool_jsons       = {kMathTool};
+                   input.options.forced_tool_name = "math_interpreter";
+                   input.options.open_answer      = true;
+               }),
+               "an opened answer refuses a forced call");
+    }
+    {
+        // An opened answer (typed decision read) closes an empty [THINK][/THINK] block so the
+        // first generated token lands on the answer instead of opening [THINK]. Normal chat
+        // (open_answer=false) stays byte-identical and lets the model open [THINK] itself.
+        ninfer::PromptInput opened;
+        opened.messages.push_back(text_message(ninfer::ChatRole::User, "a"));
+        opened.options.continuation    = ninfer::PromptContinuationMode::NewAssistantTurn;
+        opened.options.enable_thinking = false;
+        opened.options.open_answer     = true;
+        const auto opened_prompt       = frontend.prepare(std::move(opened));
+        const auto opened_ids          = opened_prompt.token_ids();
+        expect(std::vector<ninfer::TokenId>(opened_ids.begin(), opened_ids.end()) ==
+                   tokens_of("<s>" + kLow + "[INST]a[/INST][THINK][/THINK]"),
+               "opened answer closes empty think block: " + decoded(opened_ids));
+        expect(opened_ids.size() >= 2 && opened_ids[opened_ids.size() - 2] == kThinkOpen &&
+                   opened_ids.back() == kThinkClose,
+               "opened answer ends with [THINK][/THINK] control tokens");
+        expect(!opened_prompt.summary().model_opens_reasoning &&
+                   !opened_prompt.summary().starts_in_reasoning,
+               "opened answer does not leave model_opens_reasoning set");
+
+        ninfer::PromptInput chat;
+        chat.messages.push_back(text_message(ninfer::ChatRole::User, "a"));
+        chat.options.continuation    = ninfer::PromptContinuationMode::NewAssistantTurn;
+        chat.options.enable_thinking = false;
+        const auto chat_prompt       = frontend.prepare(std::move(chat));
+        const auto chat_ids          = chat_prompt.token_ids();
+        expect(std::vector<ninfer::TokenId>(chat_ids.begin(), chat_ids.end()) ==
+                   tokens_of("<s>" + kLow + "[INST]a[/INST]"),
+               "normal chat without open_answer is unchanged: " + decoded(chat_ids));
+        expect(chat_prompt.summary().model_opens_reasoning &&
+                   !chat_prompt.summary().starts_in_reasoning,
+               "normal chat keeps model_opens_reasoning");
     }
     {
         // chat-v15-prefixed-final: a final assistant message the model continues has no </s>.

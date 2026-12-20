@@ -618,10 +618,12 @@ RenderedChat CompiledChatTemplate::render_as(const std::vector<ChatMessage>& mes
     // thinks only when asked.
     const bool new_turn = !continuation && options.add_generation_prompt;
     if (options.tool_call_syntax == ToolCallSyntax::Inkling) {
-        result.model_opens_reasoning = true;
+        result.model_opens_reasoning = !options.open_answer;
     } else if (options.tool_call_syntax == ToolCallSyntax::Mistral5) {
-        // A forced call's prompt ends inside the call.
-        result.model_opens_reasoning = new_turn && options.forced_tool_name.empty();
+        // A forced call's prompt ends inside the call; an opened answer closes an empty
+        // reasoning block so the first generated token lands on the answer.
+        result.model_opens_reasoning =
+            new_turn && options.forced_tool_name.empty() && !options.open_answer;
     } else if (options.tool_call_syntax == ToolCallSyntax::Muse) {
         // A forced call's prompt ends inside the call; thinking off closed an empty reasoning
         // message.
@@ -857,6 +859,16 @@ RenderedChat CompiledChatTemplate::render_as(const std::vector<ChatMessage>& mes
         }
         output.text.append(kInklingHeader);
         output.text.append(kInklingText);
+    }
+    if (options.open_answer && options.tool_call_syntax == ToolCallSyntax::Mistral5) {
+        // Mistral 5's template has no thinking-off switch, and the model opens [THINK] itself
+        // when it reasons: a read of the answer's first token closes an empty reasoning block.
+        if (continuation || !options.add_generation_prompt || !options.forced_tool_name.empty()) {
+            throw std::invalid_argument("an opened answer requires a new assistant turn without "
+                                        "a forced call");
+        }
+        output.text.append(kMistral5ThinkOpen);
+        output.text.append(kMistral5ThinkClose);
     }
     if (!options.forced_tool_name.empty()) {
         // The syntax's call opens with the function name; everything the model produces after

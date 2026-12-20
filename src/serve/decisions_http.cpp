@@ -51,6 +51,16 @@ void HttpServer::handle_decisions(const httplib::Request& req, httplib::Response
         }
         return found->second;
     };
+    WideLabelStyle wide_style = WideLabelStyle::Digits;
+    const auto wide_labels_ok = [&](const DecisionLabels& candidate) {
+        for (const std::string& code : candidate.texts) {
+            std::vector<ninfer::TokenId> pieces;
+            pieces.reserve(code.size());
+            for (const char ch : code) { pieces.push_back(token(std::string(1, ch))); }
+            if (lease.service().tokenize(code, false) != pieces) { return false; }
+        }
+        return true;
+    };
     try {
         const RequestJson body = parse_json_body(req);
         request       = system_one ? parse_systemone_request(body) : parse_decisions_request(body);
@@ -102,22 +112,29 @@ void HttpServer::handle_decisions(const httplib::Request& req, httplib::Response
             lease.service().acquire_read_media(media, kMaximumDecisionMediaCopies / copies,
                                                [&req] { return client_disconnected(req); });
         }
+        // Resolve the wide-label alphabet for the request once: try fixed-width digits first,
+        // falling back to two-character letter+digit codes (A0..Z9) when the tokenizer groups
+        // consecutive digits (e.g. Flint, DeepSeek-V4.1, Inkling 2, Muse Glimmer).
         for (const DecisionQuestion& question : request.questions) {
-            labels.push_back(decision_labels(question));
+            const DecisionLabels digits =
+                decision_labels(question, WideLabelStyle::Digits, request.first_level);
+            if (digits.width <= 1) { continue; }
+            if (wide_labels_ok(digits)) { continue; }
+            wide_style = WideLabelStyle::LetterDigit;
+            break;
+        }
+        for (const DecisionQuestion& question : request.questions) {
+            labels.push_back(decision_labels(question, wide_style, request.first_level));
             nodes.push_back(decision_read_nodes(labels.back(), token));
-            if (labels.back().width > 1) {
-                // A wide label must read as its digits' tokens one after another.
+            if (labels.back().width > 1 && !wide_labels_ok(labels.back())) {
                 const std::string& sample = labels.back().texts.back();
-                std::vector<ninfer::TokenId> digits;
-                for (const char digit : sample) { digits.push_back(token(std::string(1, digit))); }
-                if (lease.service().tokenize(sample, false) != digits) {
-                    bad_request("the model's tokenizer does not read " + sample +
-                                    " a digit at a time",
-                                "questions");
-                }
+                bad_request("the model's tokenizer does not read " + sample +
+                                " one character at a time",
+                            "questions");
             }
             questions.push_back(make_decision_read(request, question, nodes.back().front().readout,
-                                                   conversation ? &*conversation : nullptr));
+                                                   conversation ? &*conversation : nullptr,
+                                                   wide_style));
         }
     } catch (const ApiException& exception) {
         write_openai_error(res, exception.error());
@@ -273,10 +290,61 @@ void HttpServer::handle_decisions(const httplib::Request& req, httplib::Response
     const GenerationRequest* conversation_read = conversation ? &*conversation : nullptr;
     std::vector<DecisionAnswer> answers(request.questions.size());
     try {
+        // When thinking_mode is Low, ask every question with thinking on first and read labels
+        // right after the reasoning; any question whose reasoning reached no answer falls back to
+        // a direct one-pass read.
+        std::vector<bool> answered_by_low(request.questions.size(), false);
+        if (request.thinking_mode == DecisionThinkingMode::Low) {
+            std::vector<GenerationRequest> reasoning;
+            reasoning.reserve(request.questions.size());
+            for (const DecisionQuestion& question : request.questions) {
+                reasoning.push_back(make_decision_reasoning(request, question, conversation_read,
+                                                            wide_style));
+            }
+            const std::vector<GenerationOutcome> thought = run_generations(reasoning);
+            std::vector<GenerationRequest> reasoned;
+            reasoned.reserve(request.questions.size());
+            std::vector<BranchRead> after;
+            std::vector<std::size_t> after_first;
+            std::vector<std::size_t> after_of;
+            std::vector<std::size_t> before_answer;
+            for (std::size_t q = 0; q < request.questions.size(); ++q) {
+                const std::optional<std::size_t> end =
+                    decision_reasoning_end(thought[q].tokens, thought[q].content_logprobs);
+                if (!end) { continue; }
+                reasoned.push_back(
+                    make_decision_reasoned_read(reasoning[q], nodes[q].front().readout));
+                after_first.push_back(after.size());
+                after_of.push_back(q);
+                before_answer.push_back(*end);
+                const auto reasoning_tokens = std::span(thought[q].tokens).first(*end);
+                for (const DecisionReadNode& node : nodes[q]) {
+                    std::vector<ninfer::TokenId> continuation(reasoning_tokens.begin(),
+                                                              reasoning_tokens.end());
+                    continuation.insert(continuation.end(), node.continuation.begin(),
+                                        node.continuation.end());
+                    after.push_back(BranchRead{.request      = &reasoned.back(),
+                                               .continuation = std::move(continuation),
+                                               .readout      = node.readout});
+                }
+            }
+            if (!after.empty()) {
+                const std::vector<ninfer::TokenLogprob> read_after = run_reads(after);
+                for (std::size_t r = 0; r < after_of.size(); ++r) {
+                    const std::size_t q     = after_of[r];
+                    DecisionAnswer answer   = answer_of(q, read_after, after_first[r]);
+                    answer.reasoned         = true;
+                    answer.reasoning_tokens = static_cast<std::uint32_t>(before_answer[r]);
+                    answers[q]              = std::move(answer);
+                    answered_by_low[q]      = true;
+                }
+            }
+        }
         // Questions read directly, and choice questions Runoff answers.
         std::vector<std::size_t> direct;
         std::vector<std::size_t> runoff;
         for (std::size_t q = 0; q < request.questions.size(); ++q) {
+            if (answered_by_low[q]) { continue; }
             const bool by_runoff =
                 request.runoff && request.questions[q].type == DecisionType::Choice;
             (by_runoff ? runoff : direct).push_back(q);
@@ -306,7 +374,8 @@ void HttpServer::handle_decisions(const httplib::Request& req, httplib::Response
                                            .readout = noul_nodes.front().readout});
             }
         }
-        const std::vector<ninfer::TokenLogprob> records = run_reads(reads);
+        const std::vector<ninfer::TokenLogprob> records =
+            reads.empty() ? std::vector<ninfer::TokenLogprob>{} : run_reads(reads);
         for (std::size_t k = 0; k < direct.size(); ++k) {
             answers[direct[k]] = answer_of(direct[k], records, first[k]);
         }
@@ -338,11 +407,12 @@ void HttpServer::handle_decisions(const httplib::Request& req, httplib::Response
                 const DecisionQuestion& question = request.questions[runoff[k]];
                 for (std::size_t shift = 0; shift < candidates[k].ranking.size(); ++shift) {
                     listings.push_back(runoff_listing(question, candidates[k], shift));
-                    listing_labels.push_back(decision_labels(listings.back()));
+                    listing_labels.push_back(
+                        decision_labels(listings.back(), wide_style, request.first_level));
                     listing_nodes.push_back(decision_read_nodes(listing_labels.back(), token));
                     listing_reads.push_back(make_decision_read(listed_request, listings.back(),
                                                                listing_nodes.back().front().readout,
-                                                               conversation_read));
+                                                               conversation_read, wide_style));
                     listing_first.push_back(second.size());
                     for (const DecisionReadNode& node : listing_nodes.back()) {
                         second.push_back(BranchRead{.request      = &listing_reads.back(),
@@ -385,14 +455,16 @@ void HttpServer::handle_decisions(const httplib::Request& req, httplib::Response
         // to the answer. A reasoning that reaches no answer leaves the answer as it was.
         std::vector<std::size_t> uncertain;
         for (std::size_t q = 0; q < request.questions.size(); ++q) {
-            if (answers[q].margin < request.reasoning_margin) { uncertain.push_back(q); }
+            if (!answered_by_low[q] && answers[q].margin < request.reasoning_margin) {
+                uncertain.push_back(q);
+            }
         }
         if (!uncertain.empty()) {
             std::vector<GenerationRequest> reasoning;
             reasoning.reserve(uncertain.size());
             for (const std::size_t q : uncertain) {
-                reasoning.push_back(
-                    make_decision_reasoning(request, request.questions[q], conversation_read));
+                reasoning.push_back(make_decision_reasoning(request, request.questions[q],
+                                                            conversation_read, wide_style));
             }
             const std::vector<GenerationOutcome> thought = run_generations(reasoning);
             std::vector<GenerationRequest> reasoned;

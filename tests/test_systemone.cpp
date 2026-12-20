@@ -850,6 +850,166 @@ void boxes() {
     expect(refused, "a conversation with no still image cannot satisfy a box");
 }
 
+void wide_letter_digit_and_thinking_mode() {
+    // WideLabelStyle::LetterDigit encodes 27..255 options as A0..Z9 in 2 trie levels.
+    DecisionQuestion wide_choice;
+    wide_choice.type         = DecisionType::Choice;
+    wide_choice.instructions = "Pick one.";
+    wide_choice.options.resize(120);
+    for (std::size_t k = 0; k < wide_choice.options.size(); ++k) {
+        wide_choice.options[k].text  = "opt_" + std::to_string(k);
+        wide_choice.options[k].value = wide_choice.options[k].text;
+    }
+    const DecisionLabels ld = decision_labels(wide_choice, WideLabelStyle::LetterDigit);
+    expect(ld.width == 2 && ld.texts.size() == 120 && ld.texts.front() == "A0" &&
+               ld.texts[10] == "B0" && ld.texts.back() == "L9",
+           "LetterDigit labels 120 options as A0..L9");
+    const std::vector<DecisionReadNode> ld_nodes = decision_read_nodes(
+        ld, [](const std::string& piece) { return static_cast<ninfer::TokenId>(piece[0]); });
+    // 1 root node (A..L, 12 branches) + 12 child nodes (0..9, 10 branches each).
+    expect(ld_nodes.size() == 13 && ld_nodes.front().readout.size() == 12 &&
+               ld_nodes[1].readout.size() == 10,
+           "LetterDigit 120-option trie has 13 nodes with <= 12 readout tokens per node");
+
+    DecisionQuestion max_choice;
+    max_choice.type = DecisionType::Choice;
+    max_choice.options.resize(255);
+    const DecisionLabels max_ld = decision_labels(max_choice, WideLabelStyle::LetterDigit);
+    expect(max_ld.width == 2 && max_ld.texts.front() == "A0" && max_ld.texts.back() == "Z4",
+           "LetterDigit covers all 255 options as A0..Z4");
+    const std::vector<DecisionReadNode> max_nodes = decision_read_nodes(
+        max_ld, [](const std::string& piece) { return static_cast<ninfer::TokenId>(piece[0]); });
+    expect(max_nodes.size() == 27 && max_nodes.front().readout.size() == 26 &&
+               max_nodes.back().readout.size() == 5,
+           "LetterDigit 255-option trie stays within 2 levels and 26 root tokens");
+
+    // Verify factored logprob reading over the 2-level A0..L9 trie: B (0.6) -> 3 (0.5) => 0.30.
+    std::vector<ninfer::TokenLogprob> records(ld_nodes.size());
+    {
+        std::vector<double> root_lps(12, std::log(0.02));
+        root_lps[1] = std::log(0.6); // 'B'
+        records[0]  = read(root_lps, {{'B', 0.6}, {'A', 0.02}});
+        for (std::size_t c = 0; c < 12; ++c) {
+            std::vector<double> child_lps(10, std::log(0.05));
+            if (c == 1) { child_lps[3] = std::log(0.5); } // '3' under 'B' => option 13 ("B3")
+            records[1 + c] = read(child_lps, {{c == 1 ? '3' : '0', c == 1 ? 0.5 : 0.05}});
+        }
+    }
+    std::vector<const ninfer::TokenLogprob*> ptrs;
+    for (const auto& rec : records) { ptrs.push_back(&rec); }
+    const DecisionAnswer ld_ans = read_decision(ptrs, ld_nodes, ld);
+    double sum = 0.0;
+    for (double p : ld_ans.probabilities) { sum += p; }
+    expect(close_to(sum, 1.0) && ld_ans.argmax_is_label &&
+               ld_ans.probabilities[13] > ld_ans.probabilities[10] &&
+               ld_ans.probabilities[13] > 0.35,
+           "LetterDigit 2-level trie factors p(letter) * p(digit|letter) cleanly");
+
+    DecisionRequest wide_req;
+    wide_req.state     = "state";
+    wide_req.questions = {wide_choice};
+    const GenerationRequest ld_prompt = make_decision_read(
+        wide_req, wide_req.questions.front(), ld_nodes.front().readout, nullptr,
+        WideLabelStyle::LetterDigit);
+    expect(user_text(ld_prompt).find("Reply with the option's code (A0 to L9) and nothing else.") !=
+               std::string::npos &&
+               ld_prompt.speculative_drafting,
+           "LetterDigit prompt asks for option code and enables drafting continuation");
+
+    // thinking_mode and reasoning_effort parsing and wiring.
+    const DecisionRequest def = parse_systemone_request(RequestJson::parse(kSystemOne));
+    expect(def.thinking_mode == DecisionThinkingMode::Skip && !def.reasoning_effort.has_value() &&
+               def.first_level == 0,
+           "default thinking_mode is skip with no reasoning_effort override and 0-based scores");
+
+    const DecisionRequest s1_low = parse_systemone_request(RequestJson::parse(
+        R"({"state": "s", "thinking_mode": "low", "reasoning_effort": "medium",
+            "questions": {"q": {"type": "noul", "instructions": "i"}}})"));
+    expect(s1_low.thinking_mode == DecisionThinkingMode::Low &&
+               s1_low.reasoning_effort == RequestedReasoningEffort::Medium,
+           "System One parses thinking_mode=low and reasoning_effort");
+
+    const DecisionRequest oa_low = parse_decisions_request(RequestJson::parse(
+        R"({"input": "s", "thinking_mode": "low", "reasoning_effort": "max",
+            "questions": [{"type": "predicate", "instructions": "i"}]})"));
+    expect(oa_low.thinking_mode == DecisionThinkingMode::Low &&
+               oa_low.reasoning_effort == RequestedReasoningEffort::Max,
+           "OpenAI dialect parses thinking_mode=low and reasoning_effort");
+
+    expect(systemone_refusal(R"({"state": "s", "thinking_mode": "high",
+                                 "questions": {"q": {"type": "noul", "instructions": "i"}}})")
+                   .param == "thinking_mode",
+           "unknown thinking_mode is refused");
+    expect(systemone_refusal(R"({"state": "s", "thinking_mode": true,
+                                 "questions": {"q": {"type": "noul", "instructions": "i"}}})")
+                   .param == "thinking_mode",
+           "non-string thinking_mode is refused");
+    expect(systemone_refusal(R"({"state": "s", "reasoning_effort": "none",
+                                 "questions": {"q": {"type": "noul", "instructions": "i"}}})")
+                   .param == "reasoning_effort",
+           "reasoning_effort=none is refused on decisions");
+    expect(decisions_refusal(R"({"input": "s", "reasoning_effort": "bogus",
+                                 "questions": [{"type": "predicate", "instructions": "i"}]})")
+                   .param == "reasoning_effort",
+           "invalid reasoning_effort is refused on OpenAI decisions");
+
+    // make_decision_reasoning defaults to Low effort when thinking_mode=low, respects explicit
+    // reasoning_effort, and clears conflicting reasoning_effort in conversation kwargs.
+    DecisionRequest low_only = parse_systemone_request(RequestJson::parse(
+        R"({"state": "s", "thinking_mode": "low",
+            "questions": {"q": {"type": "noul", "instructions": "i"}}})"));
+    GenerationRequest conv;
+    conv.messages.push_back(ChatTurn{.role    = ninfer::ChatRole::User,
+                                     .content = {{.kind = ContentKind::Text, .text = "hi"}}});
+    conv.chat_template_kwargs_json = R"({"enable_thinking":false,"reasoning_effort":"high","foo":1})";
+    const GenerationRequest low_reason =
+        make_decision_reasoning(low_only, low_only.questions.front(), &conv);
+    expect(low_reason.enable_thinking == true &&
+               low_reason.reasoning_effort == RequestedReasoningEffort::Low,
+           "thinking_mode=low defaults make_decision_reasoning to Low effort");
+    const Json stripped = Json::parse(low_reason.chat_template_kwargs_json);
+    expect(!stripped.contains("enable_thinking") && !stripped.contains("reasoning_effort") &&
+               stripped["foo"] == 1,
+           "conflicting conversation reasoning_effort is stripped while other kwargs stay");
+
+    const GenerationRequest med_reason =
+        make_decision_reasoning(s1_low, s1_low.questions.front(), nullptr);
+    expect(med_reason.reasoning_effort == RequestedReasoningEffort::Medium,
+           "explicit reasoning_effort overrides thinking_mode=low default");
+
+    // Diagnostics for direct thinking_mode=low reasoning omit empty one_pass_probabilities.
+    std::vector<DecisionAnswer> low_ans(1);
+    low_ans[0] = {.probabilities    = {0.9, 0.1},
+                  .label_mass       = 0.99,
+                  .argmax_is_label  = true,
+                  .margin           = 0.8,
+                  .reasoned         = true,
+                  .reasoning_tokens = 42};
+    const Json low_resp = Json::parse(make_decision_response(low_only, low_ans, 80, 43));
+    const Json& diag_r  = low_resp["diagnostics"]["q"]["reasoning"];
+    expect(diag_r["tokens"] == 42 && !diag_r.contains("one_pass_probabilities") &&
+               !diag_r.contains("one_pass_margin"),
+           "direct thinking_mode=low reasoning diagnostics report tokens without empty one_pass fields");
+
+    // first_level = 1 shifts score labels and expected value from 0..K-1 to 1..K.
+    DecisionRequest score_one = parse_systemone_request(RequestJson::parse(kSystemOne));
+    score_one.first_level     = 1;
+    const DecisionLabels s1_labels =
+        decision_labels(score_one.questions[2], WideLabelStyle::Digits, score_one.first_level);
+    expect(s1_labels.texts == std::vector<std::string>({"1", "2", "3"}),
+           "first_level=1 labels 3-level score as 1, 2, 3");
+    std::vector<DecisionAnswer> shifted(3);
+    shifted[0] = {.probabilities = {0.25, 0.75}, .label_mass = 0.8, .argmax_is_label = true};
+    shifted[1] = {.probabilities = {0.9, 0.1}, .label_mass = 0.5, .argmax_is_label = false};
+    shifted[2] = {.probabilities = {0.2, 0.5, 0.3}, .label_mass = 1.0, .argmax_is_label = true};
+    const Json shifted_resp = Json::parse(make_decision_response(score_one, shifted, 100, 3));
+    expect(close_to(shifted_resp["answers"]["tone"]["score"].get<double>(), 2.1) &&
+               shifted_resp["answers"]["tone"]["legend"].contains("1") &&
+               shifted_resp["answers"]["tone"]["legend"].contains("3") &&
+               !shifted_resp["answers"]["tone"]["legend"].contains("0"),
+           "first_level=1 shifts score response keys and expected score by +1");
+}
+
 } // namespace
 
 int main() {
@@ -859,6 +1019,7 @@ int main() {
         prompts();
         media();
         boxes();
+        wide_letter_digit_and_thinking_mode();
         singleton_score();
         reading();
         responses();
